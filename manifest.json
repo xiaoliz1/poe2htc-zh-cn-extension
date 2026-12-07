@@ -1,0 +1,49 @@
+{
+  "manifest_version": 3,
+  "name": "POE2HTC 流放之路2 简体中文汉化",
+  "short_name": "POE2HTC 简中",
+  "version": "1.0.0",
+  "description": "为 poe2htc.com（流放之路2做装规划与成本计算器）提供流放2简体中文汉化、中文搜索词缀与简体客户端装备粘贴兼容。",
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://poe2htc.com/*",
+    "https://www.poe2htc.com/*"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "POE2HTC 简体中文汉化",
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://poe2htc.com/*",
+        "https://www.poe2htc.com/*"
+      ],
+      "js": [
+        "data/dict-terms.js",
+        "data/dict-mods.js",
+        "data/dict-ui.js",
+        "content/translator.js",
+        "content/search-bridge.js",
+        "content/paste-bridge.js",
+        "content/main.js"
+      ],
+      "css": [
+        "content/styles.css"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}
