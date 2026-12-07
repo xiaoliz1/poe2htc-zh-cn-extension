@@ -1,13 +1,21 @@
 // React-safe in-place DOM translator for poe2htc.com
-// Key invariant: NEVER removes, replaces, or wraps Text nodes — only mutates node.nodeValue in place.
-// This guarantees 100% compatibility with React reconciliation (no removeChild NotFoundError).
+// Key invariants:
+// 1. NEVER removes, replaces, or wraps Text nodes — only mutates node.nodeValue in place.
+// 2. Translates contiguous Text-node runs together (e.g. React JSX `<span>Any {side}</span>`
+//    or `<button>Full graph · {n} states</button>` renders adjacent Text nodes), writing the
+//    translated result into the first Text node and '' into trailing sibling Text nodes of the run,
+//    while tracking each individual node's original value so React updates & EN restoration work cleanly.
+// 3. Translates placeholder/title/aria-label attributes on ALL elements INCLUDING <input> & <textarea>.
 
 (() => {
   'use strict';
 
   const NS = (globalThis.POE2HTC_ZH = globalThis.POE2HTC_ZH || {});
 
-  const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA', 'INPUT', 'CODE', 'PRE']);
+  // Never walk inside these subtrees at all
+  const SKIP_SUBTREE = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE']);
+  // Never mutate Text children of these elements (still translate their attributes like placeholder!)
+  const SKIP_TEXT_PARENTS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA', 'INPUT', 'CODE', 'PRE']);
   const ATTR_LIST = ['placeholder', 'title', 'aria-label'];
 
   // Track original English values per Text node & Element attribute
@@ -38,7 +46,7 @@
 
     const leading = raw.match(/^\s*/)[0];
     const trailing = raw.match(/\s*$/)[0];
-    const core = raw.trim();
+    const core = raw.trim().replace(/\s+/g, ' ');
     if (!core) return null;
 
     const cache = mode === 'bilingual' ? cacheBi : cacheZh;
@@ -58,7 +66,7 @@
     if (Object.prototype.hasOwnProperty.call(ui.UI_EXACT, core)) {
       zh = ui.UI_EXACT[core];
     }
-    // Priority 2: Exact PoE2 domain terms (categories, variants, tablets, currencies, omens, runes, alloys, classes)
+    // Priority 2: Exact PoE2 domain terms
     else if (Object.prototype.hasOwnProperty.call(terms.ITEM_CATEGORIES, core)) {
       zh = terms.ITEM_CATEGORIES[core];
       isShortDomainTerm = true;
@@ -94,11 +102,10 @@
         zh = modZh;
         isShortDomainTerm = true;
       } else {
-        // Priority 4: Dynamic sentences, action labels, tier labels, state words
+        // Priority 4: Dynamic sentences, action labels, tier labels, state words, route lines
         const dyn = ui.translateDynamic(core, { terms, mods });
         if (dyn !== null) {
           zh = dyn;
-          // Show bilingual for short action/essence names, keep long sentences concise
           isShortDomainTerm = core.length <= 42 && !core.includes(' — ') && !core.endsWith('.');
         }
       }
@@ -117,27 +124,78 @@
     return result === null ? null : leading + result + trailing;
   }
 
-  function processTextNode(node) {
-    const parent = node.parentElement;
-    if (!parent || SKIP_TAGS.has(parent.tagName) || isOwnUiNode(parent)) return;
-
-    const current = node.nodeValue;
-    if (current === null) return;
-
+  function syncTextNodeOrig(node) {
+    const current = node.nodeValue ?? '';
     let rec = textStore.get(node);
     if (!rec) {
       rec = { orig: current, rendered: current };
       textStore.set(node, rec);
     } else if (current !== rec.rendered) {
-      // React updated the text node to a new English string — capture the new original!
+      // React updated this Text node to a new English value
       rec.orig = current;
       rec.rendered = current;
     }
+    return rec;
+  }
 
-    const target = currentMode === 'en' ? rec.orig : (lookupTranslation(rec.orig, currentMode) ?? rec.orig);
-    if (node.nodeValue !== target) {
-      rec.rendered = target;
-      node.nodeValue = target;
+  function setNodeText(node, rec, value) {
+    if (node.nodeValue !== value) {
+      rec.rendered = value;
+      node.nodeValue = value;
+    }
+  }
+
+  /**
+   * Process a contiguous run of sibling Text nodes inside an element.
+   * For a single node: translates in place.
+   * For 2+ adjacent Text nodes (common in React JSX like `<span>Any {side}</span>` or `<button>Full graph · {n} states</button>`):
+   * tries translating the joined text first; if matched, writes it into run[0] and '' into run[1..n-1].
+   * Otherwise translates each Text node individually.
+   */
+  function processTextRun(run) {
+    if (run.length === 0) return;
+    const recs = run.map(syncTextNodeOrig);
+
+    if (currentMode === 'en') {
+      for (let i = 0; i < run.length; i++) {
+        setNodeText(run[i], recs[i], recs[i].orig);
+      }
+      return;
+    }
+
+    if (run.length > 1) {
+      const joined = recs.map((r) => r.orig).join('');
+      const joinedTr = lookupTranslation(joined, currentMode);
+      if (joinedTr !== null && joinedTr !== joined) {
+        setNodeText(run[0], recs[0], joinedTr);
+        for (let i = 1; i < run.length; i++) {
+          setNodeText(run[i], recs[i], '');
+        }
+        return;
+      }
+    }
+
+    for (let i = 0; i < run.length; i++) {
+      const target = lookupTranslation(recs[i].orig, currentMode) ?? recs[i].orig;
+      setNodeText(run[i], recs[i], target);
+    }
+  }
+
+  function processElementChildren(el) {
+    if (SKIP_TEXT_PARENTS.has(el.tagName)) return;
+    let run = [];
+    for (let child = el.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        run.push(child);
+      } else {
+        if (run.length > 0) {
+          processTextRun(run);
+          run = [];
+        }
+      }
+    }
+    if (run.length > 0) {
+      processTextRun(run);
     }
   }
 
@@ -174,28 +232,28 @@
   function walkAndTranslate(root) {
     if (!root) return;
     if (root.nodeType === Node.TEXT_NODE) {
-      processTextNode(root);
+      if (root.parentElement && !isOwnUiNode(root.parentElement) && !SKIP_TEXT_PARENTS.has(root.parentElement.tagName)) {
+        processElementChildren(root.parentElement);
+      }
       return;
     }
     if (root.nodeType !== Node.ELEMENT_NODE && root.nodeType !== Node.DOCUMENT_NODE) return;
 
     const startEl = root.nodeType === Node.DOCUMENT_NODE ? root.body : root;
-    if (!startEl || isOwnUiNode(startEl)) return;
+    if (!startEl || isOwnUiNode(startEl) || SKIP_SUBTREE.has(startEl.tagName)) return;
 
     if (startEl.nodeType === Node.ELEMENT_NODE) {
       processAttributes(startEl);
+      processElementChildren(startEl);
     }
 
     const walker = document.createTreeWalker(
       startEl,
-      NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+      NodeFilter.SHOW_ELEMENT,
       {
         acceptNode(n) {
-          if (n.nodeType === Node.ELEMENT_NODE) {
-            if (SKIP_TAGS.has(n.tagName)) return NodeFilter.FILTER_REJECT;
-            if (n.dataset && n.dataset.poe2htcZhUi === '1') return NodeFilter.FILTER_REJECT;
-            return NodeFilter.FILTER_ACCEPT;
-          }
+          if (SKIP_SUBTREE.has(n.tagName)) return NodeFilter.FILTER_REJECT;
+          if (n.dataset && n.dataset.poe2htcZhUi === '1') return NodeFilter.FILTER_REJECT;
           return NodeFilter.FILTER_ACCEPT;
         },
       }
@@ -203,11 +261,8 @@
 
     let curr;
     while ((curr = walker.nextNode())) {
-      if (curr.nodeType === Node.TEXT_NODE) {
-        processTextNode(curr);
-      } else if (curr.nodeType === Node.ELEMENT_NODE) {
-        processAttributes(curr);
-      }
+      processAttributes(curr);
+      processElementChildren(curr);
     }
   }
 
@@ -217,7 +272,6 @@
     const roots = Array.from(pendingRoots);
     pendingRoots.clear();
 
-    // Pause observer briefly while mutating DOM to avoid self-trigger loops
     if (observer) observer.disconnect();
     try {
       for (let i = 0; i < roots.length; i++) {
@@ -251,6 +305,8 @@
               enqueue(m.target);
             }
           } else if (m.type === 'childList') {
+            // Re-scan parent if text nodes were added/removed so contiguous text runs stay accurate
+            if (m.target && !isOwnUiNode(m.target)) enqueue(m.target);
             for (let j = 0; j < m.addedNodes.length; j++) {
               const added = m.addedNodes[j];
               if (!isOwnUiNode(added)) enqueue(added);
@@ -272,7 +328,6 @@
     if (currentMode === 'en') {
       document.documentElement.removeAttribute('translate');
     } else {
-      // Prevent Chrome/Edge built-in translator from replacing text nodes with <font> tags
       document.documentElement.setAttribute('translate', 'no');
     }
   }
@@ -284,7 +339,6 @@
     if (observer) observer.disconnect();
     try {
       walkAndTranslate(document.body);
-      // Translate document title too
       if (mode === 'en') {
         if (document.title.includes('流放之路2')) document.title = 'POE2HTC — Path of Exile 2 How to Craft';
       } else {

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "POE2HTC 流放之路2 简体中文汉化",
   "short_name": "POE2HTC 简中",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "为 poe2htc.com（流放之路2做装规划与成本计算器）提供流放2简体中文汉化、中文搜索词缀与简体客户端装备粘贴兼容。",
   "permissions": [
     "storage"
